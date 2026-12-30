@@ -5,6 +5,8 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
 <meta name="robots" content="noindex, nofollow" />
 <meta name="referrer" content="no-referrer" />
+<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+<meta http-equiv="Pragma" content="no-cache" />
 <title>星球书房</title>
 <style>
   :root {
@@ -58,6 +60,21 @@
     display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;
     font-size: 12.5px; color: var(--ink3); margin-bottom: 14px; padding: 0 4px;
   }
+  .meta-right { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .sync-btn {
+    border: 1px solid var(--line); background: #fff; color: var(--ink2);
+    font-size: 12px; padding: 2px 9px; border-radius: 7px; cursor: pointer; font-family: inherit;
+    transition: all 0.14s ease;
+  }
+  .sync-btn:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-soft); }
+  .sync-btn:disabled { opacity: 0.6; cursor: default; }
+  .toast-bar {
+    position: fixed; right: 18px; bottom: 20px; z-index: 90;
+    background: rgba(15, 118, 110, 0.94); color: #fff; font-size: 13px; font-weight: 500;
+    padding: 8px 14px; border-radius: 9px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.18);
+    opacity: 0; pointer-events: none; transform: translateY(8px); transition: all 0.2s ease;
+  }
+  .toast-bar.show { opacity: 1; transform: translateY(0); }
   .post {
     background: var(--paper); border: 1px solid var(--line); border-radius: var(--radius);
     padding: 18px 20px; margin-bottom: 14px; box-shadow: 0 1px 4px rgba(31,41,55,0.03);
@@ -124,18 +141,28 @@
 <main class="wrap">
   <div class="meta-bar">
     <span id="countMeta">--</span>
-    <span id="syncMeta">--</span>
+    <span class="meta-right">
+      <span id="syncMeta">--</span>
+      <button type="button" id="btnRefreshNow" class="sync-btn" title="立即检查最新归档（页面每2分钟及切回标签页时也会自动检查）">刷新</button>
+    </span>
   </div>
   <div id="feed"></div>
 </main>
+<div id="toastBar" class="toast-bar"></div>
 <div id="lightbox" class="lightbox" onclick="this.classList.remove('show')"><img id="lbImg" src="" alt="" /></div>
 <script>
 (function(){
   const LS_READ = 'planet_gh_read_v1';
   const LS_STAR = 'planet_gh_star_v1';
+  const AUTO_POLL_MS = 120000; // 每 2 分钟静默检查一次更新
   let readSet = new Set(JSON.parse(localStorage.getItem(LS_READ) || '[]'));
   let starSet = new Set(JSON.parse(localStorage.getItem(LS_STAR) || '[]'));
+  let openVerSet = new Set();
   let allPosts = [];
+  let lastSig = '';
+  let lastFetchTs = 0;
+  let fetching = false;
+  let toastTimer = null;
   let filter = 'all';
   let query = '';
 
@@ -143,15 +170,33 @@
     localStorage.setItem(LS_READ, JSON.stringify([...readSet]));
     localStorage.setItem(LS_STAR, JSON.stringify([...starSet]));
   }
+  function showToast(msg){
+    const el = document.getElementById('toastBar');
+    if(!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2800);
+  }
   function esc(s){
     return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
   }
   function linkify(s){
     return esc(s).replace(/(https?:\/\/[^\s<>"']+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
   }
+  function pad2(n){ return String(n).padStart(2, '0'); }
   function fmtTime(t){
     if(!t) return '';
-    return String(t).replace('T',' ').replace(/\.\d+.*$/,'').slice(0,16);
+    const s = String(t).trim();
+    // 若包含时区标识（如 Z 或 +08:00），严格按北京时间 (UTC+8) 格式化
+    if (/[Zz]$|[+-]\d{2}:?\d{2}$/.test(s)) {
+      const ms = Date.parse(s);
+      if (!Number.isNaN(ms)) {
+        const bj = new Date(ms + 8 * 3600 * 1000);
+        return `${bj.getUTCFullYear()}-${pad2(bj.getUTCMonth()+1)}-${pad2(bj.getUTCDate())} ${pad2(bj.getUTCHours())}:${pad2(bj.getUTCMinutes())}`;
+      }
+    }
+    return s.replace('T',' ').replace(/\.\d+.*$/,'').slice(0,16);
   }
   function render(){
     const q = query.trim().toLowerCase();
@@ -160,7 +205,7 @@
       if(filter === 'star' && !starSet.has(p.id)) return false;
       if(filter === 'img' && (!p.images || !p.images.length)) return false;
       if(q){
-        const hay = `${p.author||''} ${p.body||''} ${p.created||''}`.toLowerCase();
+        const hay = `${p.author||''} ${p.body||''} ${fmtTime(p.created)}`.toLowerCase();
         if(!hay.includes(q)) return false;
       }
       return true;
@@ -174,11 +219,12 @@
     feed.innerHTML = list.map(p => {
       const isR = readSet.has(p.id);
       const isS = starSet.has(p.id);
+      const isVerOpen = openVerSet.has(p.id);
       const imgsHtml = (p.images && p.images.length)
         ? `<div class="imgs">${p.images.map(u => `<img loading="lazy" referrerpolicy="no-referrer" src="${esc(u)}" onclick="window.__zoomImg('${esc(u)}')" alt="" />`).join('')}</div>`
         : '';
       const verHtml = (p.versions && p.versions.length > 1)
-        ? `<div class="ver-note">共留存 ${p.versions.length} 个历史版本 <button class="ver-btn" onclick="window.__toggleVer('${esc(p.id)}')">查看历史</button><div id="ver_${esc(p.id)}" class="ver-box" style="display:none;">${p.versions.map((v,i)=>`<div style="margin-bottom:8px;"><b>版本 ${i+1}</b> (${esc(fmtTime(v.saved_at))})<div style="white-space:pre-wrap;margin-top:3px;">${linkify(v.body)}</div></div>`).join('')}</div></div>`
+        ? `<div class="ver-note">共留存 ${p.versions.length} 个历史版本 <button class="ver-btn" onclick="window.__toggleVer('${esc(p.id)}')">${isVerOpen ? '收起历史' : '查看历史'}</button><div id="ver_${esc(p.id)}" class="ver-box" style="display:${isVerOpen ? 'block' : 'none'};">${p.versions.map((v,i)=>`<div style="margin-bottom:8px;"><b>版本 ${i+1}</b> (${esc(fmtTime(v.saved_at))})<div style="white-space:pre-wrap;margin-top:3px;">${linkify(v.body)}</div></div>`).join('')}</div></div>`
         : '';
       return `
         <article class="post ${isR ? 'is-read' : ''}">
@@ -199,7 +245,11 @@
   window.__toggleRead = (id) => { readSet.has(id) ? readSet.delete(id) : readSet.add(id); saveSets(); render(); };
   window.__toggleStar = (id) => { starSet.has(id) ? starSet.delete(id) : starSet.add(id); saveSets(); render(); };
   window.__zoomImg = (u) => { document.getElementById('lbImg').src = u; document.getElementById('lightbox').classList.add('show'); };
-  window.__toggleVer = (id) => { const el = document.getElementById('ver_'+id); if(el) el.style.display = el.style.display === 'none' ? 'block' : 'none'; };
+  window.__toggleVer = (id) => {
+    if (openVerSet.has(id)) openVerSet.delete(id);
+    else openVerSet.add(id);
+    render();
+  };
 
   document.getElementById('qInput').addEventListener('input', (e) => { query = e.target.value; render(); });
   document.getElementById('filterTabs').addEventListener('click', (e) => {
@@ -210,20 +260,76 @@
     render();
   });
 
-  fetch('data/posts.json?t=' + Math.floor(Date.now()/60000))
-    .then(r => r.json())
-    .then(d => {
+  async function loadPosts(opts){
+    const manual = !!(opts && opts.manual);
+    const initial = !!(opts && opts.initial);
+    if (fetching) return;
+    fetching = true;
+    const btn = document.getElementById('btnRefreshNow');
+    if (btn && manual) { btn.disabled = true; btn.textContent = '刷新中...'; }
+    try {
+      const res = await fetch('data/posts.json?_ts=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const d = await res.json();
+      lastFetchTs = Date.now();
+
       const name = d.site_name || '星球书房';
       document.title = `星球书房 · ${name}`;
       document.getElementById('siteTitle').textContent = `星球书房 · ${name}`;
       document.getElementById('siteSub').textContent = d.owner_name ? `星主：${d.owner_name} · 保留式归档` : '保留式归档';
-      document.getElementById('syncMeta').textContent = `最近同步：${fmtTime(d.exported_at)}`;
-      allPosts = d.posts || [];
-      render();
-    })
-    .catch(() => {
-      document.getElementById('feed').innerHTML = '<div class="empty">加载 posts.json 失败，请刷新重试</div>';
-    });
+
+      const syncDisp = fmtTime(d.exported_at || d.last_sync);
+      const rawSyncDisp = fmtTime(d.last_sync || d.exported_at);
+      const syncEl = document.getElementById('syncMeta');
+      if (syncEl) {
+        syncEl.textContent = `最近更新：${syncDisp}`;
+        syncEl.title = `内容同步：${rawSyncDisp} · 镜像发布：${syncDisp}（北京时间，每2分钟自动检查）`;
+      }
+
+      const nextPosts = d.posts || [];
+      const firstId = nextPosts.length ? nextPosts[0].id : '';
+      const firstVer = nextPosts.length && nextPosts[0].versions ? nextPosts[0].versions.length : 0;
+      const sig = `${nextPosts.length}|${firstId}|${firstVer}|${d.exported_at||''}|${d.last_sync||''}`;
+
+      if (initial || sig !== lastSig) {
+        const added = (!initial && allPosts.length) ? (nextPosts.length - allPosts.length) : 0;
+        allPosts = nextPosts;
+        lastSig = sig;
+        render();
+        if (!initial) {
+          showToast(added > 0 ? `已自动同步 ${added} 篇新归档` : '归档内容已自动更新');
+        }
+      } else if (manual) {
+        showToast('已是最新归档');
+      }
+    } catch (_) {
+      if (initial) {
+        document.getElementById('feed').innerHTML = '<div class="empty">加载 posts.json 失败，请点击右上角刷新重试</div>';
+      } else if (manual) {
+        showToast('检查更新失败，请稍后重试');
+      }
+    } finally {
+      fetching = false;
+      if (btn && manual) { btn.disabled = false; btn.textContent = '刷新'; }
+    }
+  }
+
+  document.getElementById('btnRefreshNow')?.addEventListener('click', () => loadPosts({ manual: true }));
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && Date.now() - lastFetchTs > 20000) {
+      loadPosts({ manual: false });
+    }
+  });
+  window.addEventListener('focus', () => {
+    if (Date.now() - lastFetchTs > 30000) {
+      loadPosts({ manual: false });
+    }
+  });
+  setInterval(() => {
+    if (!document.hidden) loadPosts({ manual: false });
+  }, AUTO_POLL_MS);
+
+  loadPosts({ initial: true });
 })();
 </script>
 </body>
